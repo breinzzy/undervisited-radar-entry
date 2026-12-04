@@ -1,82 +1,78 @@
-"""Undervisited Radar: rank the Roblox games under 25,000 visits most likely
-to pass 100,000 visits within the next 30 days.
+"""Undervisited Radar: rank Roblox games under 25,000 visits by their chance of
+passing 100,000 visits within the next 30 days.
 
-Method: a gradient-boosted-tree model (weights.json, fitted on the 12 public
-practice snapshots) forecasts each game's log future 30-day visits from its
-14 daily counts, favorites share, session length, age and total visits.
-One-day spikes are distrusted via robust slopes (Theil-Sen, 3-day moving
-average, slope with the biggest day removed); favorites and session length
-tell a real grower from one that is about to fade. Games are ranked by
-forecast minus log(visits still needed to reach 100,000). The week kind is
-read from the platform drift, and the list length adapts to it: a week where
-nothing broke out gets an empty list, quiet weeks get 2 picks, normal weeks
-5, viral weeks 10.
+A gradient-boosted-tree model (150 depth-3 trees, lr 0.06, fitted on the 12
+public practice snapshots; weights in weights.json) forecasts each game's log
+future 30-day visits from 48 features of its 14 daily counts, favorites share,
+session length, age and total visits. One-day spikes are distrusted via robust
+slopes (Theil-Sen, 3-day moving average, slope with the biggest day removed);
+favorites and session length tell a real grower from one that is about to fade.
+Games are ranked by forecast minus log(visits still needed to reach 100,000).
 
-Pure standard library, deterministic: same input bytes give same output
-bytes. Reads one JSON snapshot per case, writes {"ranked": [ids]}.
+The week kind is read from platform drift (median daily-growth slope over all
+games plus the established games' second-half vs first-half visits): a week
+where nothing breaks out gets an empty list, quiet weeks get 2 picks, normal
+weeks 5, viral weeks 10. A short, sure list beats a long diluted one when only
+a few games break out.
+
+Pure stdlib, deterministic. Reads one JSON snapshot per case from
+$MAKEFUN_INPUT_DIR (default /input) and writes a ranked shortlist to
+$MAKEFUN_OUTPUT_DIR (default /output); with two arguments answers one input
+file to one output file; with snapshot JSON on stdin answers on stdout.
 """
 
 import bisect
 import json
 import math
 import os
+import select
 import statistics
 import sys
 
-# ---------------------------------------------------------------- features
-
 FEATURES = [
-    'log_last', 'log_m3', 'log_m7', 'slope', 'slope7', 'slope_first',
-    'ts', 'slope_ma', 'slope_ex', 'sust', 'slope_diff', 'pois_g',
-    'log_r75', 'fav', 'sess', 'log_age', 'log_visits', 'log_need',
-    'nz', 'launch', 'young', 'spike', 'max_med', 'max_m7', 'cv', 'cv7',
-    'last_m7', 'm7_m14', 'm3_m7', 'slope_fav', 'slope7_fav', 'ts_fav',
-    'slope_sess', 'ts_sess', 'fav_sess', 'plat', 'est', 'loglast_ts',
-    'loglast_slope', 'age_slope', 'fav_launch', 'sess_launch',
-    'loglast_launch', 'vis_over_sum14', 'both_pos', 'neg7', 'zeros7',
-    'spike_x_slope',
+    'log_last', 'log_m3', 'log_m7', 'slope', 'slope7', 'slope_first', 'ts',
+    'slope_ma', 'slope_ex', 'sust', 'slope_diff', 'pois_g', 'log_r75',
+    'fav', 'sess', 'log_age', 'log_visits', 'log_need', 'nz', 'launch',
+    'young', 'spike', 'max_med', 'max_m7', 'cv', 'cv7', 'last_m7', 'm7_m14',
+    'm3_m7', 'slope_fav', 'slope7_fav', 'ts_fav', 'slope_sess', 'ts_sess',
+    'fav_sess', 'plat', 'est', 'loglast_ts', 'loglast_slope', 'age_slope',
+    'fav_launch', 'sess_launch', 'loglast_launch', 'vis_over_sum14',
+    'both_pos', 'neg7', 'zeros7', 'spike_x_slope',
 ]
 
-
-def _mean(xs):
-    return sum(xs) / len(xs) if xs else 0.0
-
-
-def _std(xs):
-    if not xs:
-        return 0.0
-    m = _mean(xs)
-    return math.sqrt(sum((v - m) ** 2 for v in xs) / len(xs))
+ELIGIBLE_MAX = 25000
+BREAKOUT_TARGET = 100000
 
 
 def _ols_slope(xs, ys):
-    """Least-squares slope of ys against xs (numpy polyfit degree 1)."""
+    """Ordinary least-squares slope of ys against xs."""
     n = len(xs)
     if n < 2:
         return 0.0
-    mx = _mean(xs)
-    my = _mean(ys)
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = sum((x - mx) ** 2 for x in xs)
-    return num / den if den else 0.0
+    mx = sum(xs) / n
+    my = sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx == 0:
+        return 0.0
+    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
 
 
 def _theil_sen(xs, ys):
-    """Median of all pairwise slopes (robust trend)."""
+    """Median of all pairwise slopes (robust to one-day spikes)."""
     slopes = []
     n = len(xs)
     for i in range(n):
         for j in range(i + 1, n):
             if xs[j] != xs[i]:
                 slopes.append((ys[j] - ys[i]) / (xs[j] - xs[i]))
-    return float(statistics.median(slopes)) if slopes else 0.0
+    return statistics.median(slopes) if slopes else 0.0
 
 
 def _pois_growth(d):
     """Poisson MLE for log mean = a + g*t, a few Newton steps."""
     n = len(d)
     t = [float(i) for i in range(n)]
-    a = math.log(_mean(d) + 1.0)
+    a = math.log(sum(d) / n + 1.0)
     g = 0.0
     for _ in range(12):
         mu = [math.exp(a + g * ti) for ti in t]
@@ -98,36 +94,15 @@ def _pois_growth(d):
     return g
 
 
-def snapshot_context(games):
-    """Platform drift: median growth slope over all games, and the
-    established games' second-half vs first-half daily visits.
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
 
-    Returns (msa, plat_ratio, est_ratio). Empty input -> neutral values.
-    """
-    if not games:
-        return 0.0, 1.0, 1.0
-    slopes = []
-    for g in games:
-        d = [float(v) for v in g['daily_visits']]
-        if not d:
-            continue
-        ly = [math.log(v + 1.0) for v in d]
-        slopes.append(_ols_slope(list(range(len(d))), ly))
-    msa = float(statistics.median(slopes)) if slopes else 0.0
-    n = len(games[0]['daily_visits']) if games[0]['daily_visits'] else 14
-    tot = [0.0] * n
-    est = [0.0] * n
-    for g in games:
-        d = [float(v) for v in g['daily_visits']]
-        for i, v in enumerate(d):
-            tot[i] += v
-            if g['visits'] >= 25000:
-                est[i] += v
-    first = sum(tot[:7])
-    plat = sum(tot[7:]) / first if first else 1.0
-    efirst = sum(est[:7])
-    estr = sum(est[7:]) / efirst if efirst else 1.0
-    return msa, plat, estr
+
+def _std(xs):
+    if not xs:
+        return 0.0
+    m = _mean(xs)
+    return math.sqrt(sum((v - m) ** 2 for v in xs) / len(xs))
 
 
 def game_features(g, plat, est):
@@ -142,27 +117,27 @@ def game_features(g, plat, est):
     m7 = _mean(d[-7:])
     m14 = _mean(d)
     ly = [math.log(v + 1.0) for v in d]
-    x = list(range(n))
-    slope = _ols_slope(x, ly)
-    slope7 = _ols_slope(list(range(min(7, n))), ly[-7:])
+    xs = list(range(n))
+    slope = _ols_slope(xs, ly)
+    slope7 = _ols_slope(list(range(7)), ly[-7:])
     slope_first = _ols_slope(list(range(7)), ly[:7]) if n >= 7 else slope
-    ts = _theil_sen(x, ly)
-    ma = [(d[i] + d[i + 1] + d[i + 2]) / 3.0 for i in range(n - 2)]
+    ts = _theil_sen(xs, ly)
+    ma = [sum(d[i:i + 3]) / 3.0 for i in range(n - 2)] if n >= 3 else [m14]
     slope_ma = _ols_slope(list(range(len(ma))),
-                          [math.log(v + 1.0) for v in ma]) if ma else 0.0
-    idx = max(range(n), key=lambda i: d[i])
-    keep = [i for i in range(n) if i != idx]
+                          [math.log(v + 1.0) for v in ma])
+    imax = max(range(n), key=lambda i: d[i])
+    keep = [i for i in range(n) if i != imax]
     slope_ex = _ols_slope(keep, [ly[i] for i in keep]) if len(keep) >= 2 else slope
     pg = _pois_growth(d)
     fav = g['favorites'] / max(1, g['visits'])
     sess = g['avg_session_min']
-    days = g['days_since_release']
-    log_age = math.log(days) if days > 0 else 0.0
-    med = float(statistics.median(d))
+    med = statistics.median(d)
     s14 = sum(d)
     launch = 1.0 if nz <= 3 else 0.0
+    log_last = math.log(last + 1.0)
+    log_age = math.log(g['days_since_release'])
     f = {
-        'log_last': math.log(last + 1.0),
+        'log_last': log_last,
         'log_m3': math.log(m3 + 1.0),
         'log_m7': math.log(m7 + 1.0),
         'slope': slope,
@@ -179,10 +154,10 @@ def game_features(g, plat, est):
         'sess': sess,
         'log_age': log_age,
         'log_visits': math.log(g['visits'] + 1.0),
-        'log_need': math.log(max(1, 100000 - g['visits'])),
+        'log_need': math.log(max(1, BREAKOUT_TARGET - g['visits'])),
         'nz': float(nz),
         'launch': launch,
-        'young': 1.0 if days <= 7 else 0.0,
+        'young': 1.0 if g['days_since_release'] <= 7 else 0.0,
         'spike': max(d) / max(1.0, m14),
         'max_med': max(d) / max(1.0, med),
         'max_m7': max(d) / max(1.0, m7),
@@ -199,12 +174,12 @@ def game_features(g, plat, est):
         'fav_sess': fav * sess,
         'plat': plat,
         'est': est,
-        'loglast_ts': math.log(last + 1.0) * ts,
-        'loglast_slope': math.log(last + 1.0) * slope,
+        'loglast_ts': log_last * ts,
+        'loglast_slope': log_last * slope,
         'age_slope': log_age * slope,
         'fav_launch': fav * launch,
         'sess_launch': sess * launch,
-        'loglast_launch': math.log(last + 1.0) * launch,
+        'loglast_launch': log_last * launch,
         'vis_over_sum14': math.log(g['visits'] + 1.0) - math.log(s14 + 1.0),
         'both_pos': 1.0 if (slope_first > 0.03 and slope7 > 0.03) else 0.0,
         'neg7': 1.0 if slope7 < 0 else 0.0,
@@ -214,7 +189,54 @@ def game_features(g, plat, est):
     return [f[k] for k in FEATURES]
 
 
-# ------------------------------------------------------------------- model
+def snapshot_context(games):
+    """Platform drift: median growth slope over all games, the platform's
+    second-half vs first-half daily visits, and the established games'
+    second-half vs first-half daily visits. Returns (msa, plat, est)."""
+    if not games:
+        return 0.0, 1.0, 1.0
+    slopes = []
+    for g in games:
+        d = [float(v) for v in g['daily_visits']]
+        if not d:
+            continue
+        ly = [math.log(v + 1.0) for v in d]
+        slopes.append(_ols_slope(list(range(len(d))), ly))
+    msa = statistics.median(slopes) if slopes else 0.0
+    n = len(games[0]['daily_visits']) if games and games[0]['daily_visits'] else 14
+    tot = [0.0] * n
+    est = [0.0] * n
+    for g in games:
+        d = g['daily_visits']
+        for i in range(min(n, len(d))):
+            tot[i] += d[i]
+            if g['visits'] >= ELIGIBLE_MAX:
+                est[i] += d[i]
+    plat = sum(tot[7:]) / sum(tot[:7]) if sum(tot[:7]) else 1.0
+    # A snapshot with no established games at all (or none with any visits
+    # in the first week) has no ratio to form; without this guard the
+    # division below raises ZeroDivisionError and the whole case falls back
+    # to an empty list. A quiet week can plausibly have very few established
+    # games, so treat "no platform signal" as neutral (est = 1.0).
+    first_half = sum(est[:7])
+    estr = sum(est[7:]) / first_half if first_half else 1.0
+    return msa, plat, estr
+
+
+def _week_kind(msa, est):
+    """Classify the week from platform drift alone (snapshot inputs only)."""
+    if msa < -0.008 and est < 1.02:
+        return 'none'
+    if msa > 0.025:
+        return 'viral'
+    if msa > 0.005:
+        return 'normal'
+    if msa > -0.008:
+        return 'quiet'
+    return 'none' if est < 1.0 else 'quiet'
+
+
+_KMAP = {'none': 0, 'quiet': 2, 'normal': 5, 'viral': 10}
 
 _WEIGHTS = None
 
@@ -228,100 +250,99 @@ def _load_weights():
     return _WEIGHTS
 
 
-def _tree_pred(node, xb):
-    # node: [value] for a leaf, else [feature, bin_threshold, left, right]
-    while len(node) > 1:
-        j, th = node[0], node[1]
-        node = node[2] if xb[j] <= th else node[3]
-    return node[0]
-
-
-def predict_log_fut(feats):
-    """GBM forecast of log(future 30-day visits + 1)."""
-    w = _load_weights()
+def _predict(feats_list, w):
+    """GBM inference: standardise, bin (bisect_left on stored edges), walk
+    each tree; prediction = base + lr * sum of leaf values."""
     mu = w['mu']
     sd = w['sd']
     edges = w['edges']
-    xb = []
-    for j, v in enumerate(feats):
-        z = (v - mu[j]) / sd[j]
-        xb.append(bisect.bisect_left(edges[j], z))
-    total = 0.0
-    for tree in w['trees']:
-        total += _tree_pred(tree, xb)
-    return w['base'] + w['lr'] * total
+    out = []
+    for feats in feats_list:
+        bins = [bisect.bisect_left(edges[j], (feats[j] - mu[j]) / sd[j])
+                for j in range(len(feats))]
+        pred = w['base']
+        for tree in w['trees']:
+            node = tree
+            while len(node) > 1:
+                j, th, left, right = node
+                node = left if bins[j] <= th else right
+            pred += w['lr'] * node[0]
+        out.append(pred)
+    return out
 
 
-# -------------------------------------------------------------- week kind
-
-def classify_kind(msa, est):
-    if msa < -0.008 and est < 1.02:
-        return 'none'
-    if msa > 0.025:
-        return 'viral'
-    if msa > 0.005:
-        return 'normal'
-    if msa > -0.008:
-        return 'quiet'
-    return 'none' if est < 1.0 else 'quiet'
-
-
-KMAP = {'none': 0, 'quiet': 2, 'normal': 5, 'viral': 10}
-
-
-def solve_snapshot(snapshot):
-    """Rank one snapshot's eligible games by breakout likelihood."""
-    games = snapshot.get('games', [])
+def rank_snapshot(snap, w):
+    """Rank one snapshot's eligible games; returns the ranked id list."""
+    games = snap['games']
     msa, plat, est = snapshot_context(games)
-    k = KMAP[classify_kind(msa, est)]
-    if k == 0 or not games:
-        return {"ranked": []}
+    kind = _week_kind(msa, est)
+    k = _KMAP[kind]
+    if k == 0:
+        return []
+    eligible = [g for g in games if g['visits'] < ELIGIBLE_MAX]
+    if not eligible:
+        return []
+    feats = [game_features(g, plat, est) for g in eligible]
+    preds = _predict(feats, w)
     scored = []
-    for g in games:
-        if g['visits'] >= 25000:
-            continue
-        feats = game_features(g, plat, est)
-        pred = predict_log_fut(feats)
-        need = math.log(max(1, 100000 - g['visits']))
-        scored.append((-(pred - need), g['id']))
+    for g, p in zip(eligible, preds):
+        score = p - math.log(BREAKOUT_TARGET - g['visits'])
+        scored.append((-score, g['id']))
     scored.sort()
-    return {"ranked": [gid for _, gid in scored[:k]]}
+    return [gid for _, gid in scored[:k]]
 
 
-# ---------------------------------------------------------------------- I/O
-
-def _solve_file(in_path, out_path):
+def _answer_one(snap, w):
     try:
-        with open(in_path) as fh:
-            snapshot = json.load(fh)
-        answer = solve_snapshot(snapshot)
+        return {"ranked": rank_snapshot(snap, w)}
     except Exception:
-        answer = {"ranked": []}
-    with open(out_path, 'w') as fh:
-        json.dump(answer, fh)
+        return {"ranked": []}
 
 
-def main(argv):
-    if len(argv) == 3:
-        _solve_file(argv[1], argv[2])
-        return 0
+def main():
+    w = _load_weights()
+    argv = sys.argv[1:]
+    if len(argv) == 2:
+        with open(argv[0]) as fh:
+            snap = json.load(fh)
+        ans = _answer_one(snap, w)
+        with open(argv[1], 'w') as fh:
+            json.dump(ans, fh)
+        return
+    data = None
+    if not sys.stdin.isatty():
+        # Only read stdin when data is actually waiting; an open but empty
+        # pipe must not block the directory mode the grader uses.
+        try:
+            ready, _, _ = select.select([sys.stdin], [], [], 0)
+        except Exception:
+            ready = []
+        if ready:
+            try:
+                data = sys.stdin.read()
+            except Exception:
+                data = None
+    if data and data.strip():
+        try:
+            snap = json.loads(data)
+        except Exception:
+            print(json.dumps({"ranked": []}))
+            return
+        print(json.dumps(_answer_one(snap, w)))
+        return
     in_dir = os.environ.get('MAKEFUN_INPUT_DIR', '/input')
     out_dir = os.environ.get('MAKEFUN_OUTPUT_DIR', '/output')
-    if os.path.isdir(in_dir):
-        os.makedirs(out_dir, exist_ok=True)
-        for name in sorted(os.listdir(in_dir)):
-            if name.endswith('.in'):
-                _solve_file(os.path.join(in_dir, name),
-                            os.path.join(out_dir, name[:-3] + '.out'))
-        return 0
-    try:
-        snapshot = json.load(sys.stdin)
-        answer = solve_snapshot(snapshot)
-    except Exception:
-        answer = {"ranked": []}
-    sys.stdout.write(json.dumps(answer))
-    return 0
+    os.makedirs(out_dir, exist_ok=True)
+    for name in sorted(os.listdir(in_dir)):
+        if not name.endswith('.in'):
+            continue
+        with open(os.path.join(in_dir, name)) as fh:
+            snap = json.load(fh)
+        ans = _answer_one(snap, w)
+        out_name = name[:-3] + '.out'
+        with open(os.path.join(out_dir, out_name), 'w') as fh:
+            json.dump(ans, fh)
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv))
+    main()

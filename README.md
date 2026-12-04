@@ -11,6 +11,7 @@ Undervisited Radar — a forecaster that ranks the Roblox games under 25,000 vis
 - A gradient-boosted-tree model (`weights.json`, fitted on the 12 public practice snapshots) forecasts each game's log future 30-day visits from its 14 daily counts, favorites share, session length, age and total visits. One-day spikes are distrusted via robust slopes (Theil-Sen, 3-day moving average, slope with the biggest day removed); favorites and session length tell a real grower from one that is about to fade.
 - Games are ranked by forecast minus log(visits still needed to reach 100,000).
 - The week kind is read from the platform drift (median daily-growth slope over all games plus the established games' second-half vs first-half visits): a week where nothing broke out gets an empty list, quiet weeks get 2 picks, normal weeks 5, viral weeks 10. A short, sure list beats a long diluted one when only a few games break out.
+- The established-games ratio is guarded against snapshots with no established games at all (treated as neutral instead of crashing the case), and stdin is only read when data is actually waiting, so directory mode never blocks on an empty pipe.
 
 ## Run it
 
@@ -27,7 +28,7 @@ MAKEFUN_INPUT_DIR=<kit>/examples/input MAKEFUN_OUTPUT_DIR=/tmp/out python3 main.
 node <kit>/examples/reference/checker/pack/main.ts <kit>/examples/reference/p01.in <kit>/examples/reference/p01.out /tmp/out/p01.out
 ```
 
-13/13 public examples pass (ex1 1.000, practice 0.417–1.000, mean 0.704 in-sample; leave-one-snapshot-out mean 0.691, 12/12 at the 0.4 bar). Runs in ~45 ms per case, deterministic.
+13/13 public examples pass (ex1 1.000, practice 0.417–1.000, mean 0.704 in-sample; leave-one-snapshot-out mean 0.691, 12/12 at the 0.4 bar). Runs in ~85 ms per case, deterministic.
 
 ---
 
